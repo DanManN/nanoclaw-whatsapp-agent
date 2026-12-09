@@ -132,6 +132,16 @@ describe('whatsapp-agent inbound', () => {
     });
   });
 
+  it('does not re-send typing on every host tick (indicator lasts ~25s; statuses are rate limited)', async () => {
+    routes.push(updatesOnce([textMsg('wamid.1', 'hello')]));
+    const setup = mockSetup();
+    const a = make();
+    await a.setup(setup);
+    await vi.waitFor(() => expect(setup.onInbound).toHaveBeenCalledTimes(1));
+    await a.setTyping!(`whatsapp-agent:${OWNER}`, null);
+    expect(calls.filter((c) => c.url.pathname.endsWith('/statuses'))).toHaveLength(1); // only the read receipt
+  });
+
   it('persists next_offset and the verified creator, and resumes from the offset', async () => {
     routes.push(updatesOnce([textMsg('wamid.1', 'hi')], 42));
     const setup = mockSetup();

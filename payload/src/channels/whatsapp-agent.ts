@@ -122,6 +122,9 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
   let lastStatus = 0;
   const seen = new Set<string>();
   const lastInbound = new Map<string, string>(); // platformId -> last inbound message id (for typing)
+  // The indicator lasts ~25s and statuses are rate limited, so refresh like opencode-whatsapp (22s), not on every 4s host tick.
+  const TYPING_REFRESH_MS = 20000;
+  const lastTyping = new Map<string, number>(); // platformId -> when typing was last shown
 
   function load(): State {
     try {
@@ -232,6 +235,7 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
     // Same shape namespacedPlatformId() gives init-first-agent / ncl, or the router misses the wiring.
     const platformId = `whatsapp-agent:${m.from}`;
     lastInbound.set(platformId, m.id);
+    lastTyping.set(platformId, Date.now()); // verifySender's receipt already showed typing
     setup.onMetadata(platformId, 'WhatsApp Agent', false);
     await setup.onInbound(platformId, null, {
       id: m.id,
@@ -359,7 +363,9 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
 
     async setTyping(platformId: string): Promise<void> {
       const id = lastInbound.get(platformId);
-      if (id) await markRead(id, true, false); // statuses are rate limited: skip rather than wait
+      if (!id || Date.now() - (lastTyping.get(platformId) ?? 0) < TYPING_REFRESH_MS) return;
+      // statuses are rate limited: skip rather than wait; a skipped refresh is retried on the next host tick
+      if ((await markRead(id, true, false)) === 200) lastTyping.set(platformId, Date.now());
     },
   };
 }
