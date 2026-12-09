@@ -1,0 +1,9 @@
+{
+  "notes": "Conformance fixtures for scripts/skill-conformance.test.ts — shaped fake values only, never real credentials.",
+  "scenarios": [
+    {
+      "name": "agent-api",
+      "inputs": { "api_key": "fake-whatsapp-agent-key" }
+    }
+  ]
+}

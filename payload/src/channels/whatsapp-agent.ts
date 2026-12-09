@@ -1,0 +1,386 @@
+/**
+ * WhatsApp Agents API channel adapter (native, no Chat SDK).
+ *
+ * The personal-agent API from WhatsApp app > Settings > Agents: one API key per
+ * agent, inbound by long-poll (GET /updates), outbound by POST /messages. Not
+ * Baileys/linked-device and not the Meta Business Cloud API: no business
+ * number, no public webhook. Only the agent's creator can message it; the
+ * platform answers a read receipt (POST /statuses) with 403 for anyone else,
+ * which is how this adapter verifies the sender before routing.
+ *
+ * Client logic (endpoints, auth header, long-poll loop, message shapes,
+ * pacing, backoff) follows DanManN/opencode-whatsapp src/index.ts, which cites
+ * the WhatsApp Agent Platform Developer Manual v1.
+ *
+ * Self-registers on import.
+ */
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+import { DATA_DIR } from '../config.js';
+import { readEnvFile } from '../env.js';
+import { log } from '../log.js';
+import type { ChannelAdapter, ChannelDefaults, ChannelSetup, OutboundMessage } from './adapter.js';
+import { registerChannelAdapter } from './channel-registry.js';
+
+const DEFAULT_BASE_URL = 'https://api.whatsapp.com/agent/v1';
+const MAX_TEXT = 4096; // platform cap per text message
+const CHUNK = 3900; // leave room for the "(i/n)" suffix
+
+export interface WhatsAppAgentConfig {
+  apiKey: string;
+  baseUrl: string;
+  /** JSON file holding { offset, creator } across restarts. */
+  statePath: string;
+  /** 12 sends/min and 12 statuses/min per agent. */
+  sendIntervalMs?: number;
+  /** 15 polls/min per agent. */
+  pollFloorMs?: number;
+  /** Long-poll timeout, 0-25 s. */
+  pollTimeoutSec?: number;
+}
+
+interface WaMessage {
+  from: string;
+  id: string;
+  timestamp?: string;
+  type: string;
+  text?: { body?: string };
+}
+
+interface State {
+  offset?: number;
+  creator?: string; // learned from a verified inbound message
+}
+
+interface ApiResponse {
+  status: number;
+  json: any;
+  retryAfter: number;
+}
+
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    if (signal?.aborted) return resolve();
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => (clearTimeout(t), resolve()), { once: true });
+  });
+
+/** The API key goes in every request, so only https (or a loopback test server) is allowed. */
+export function resolveBaseUrl(raw: string | undefined): string {
+  const url = new URL(raw || DEFAULT_BASE_URL);
+  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
+    throw new Error(`refusing non-https WhatsApp base URL: ${url.origin}`);
+  }
+  return url.toString().replace(/\/$/, '');
+}
+
+/** Markdown -> WhatsApp formatting (*bold*, _italic_, ~strike~). */
+export function toWhatsApp(md: string): string {
+  return md
+    .split(/(```[\s\S]*?```)/g)
+    .map((part) => {
+      if (part.startsWith('```')) return part.replace(/^```[\w+-]*\n/, '```\n');
+      return part
+        .replace(/^#{1,6}\s+(.+)$/gm, '*$1*')
+        .replace(/\*\*(.+?)\*\*/g, '*$1*')
+        .replace(/__(.+?)__/g, '_$1_')
+        .replace(/~~(.+?)~~/g, '~$1~')
+        .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '$1 ($2)');
+    })
+    .join('');
+}
+
+/** Split on paragraph, then line, then hard boundaries. */
+export function chunk(text: string, size = CHUNK): string[] {
+  const out: string[] = [];
+  let rest = text.trim();
+  while (rest.length > size) {
+    let cut = rest.lastIndexOf('\n\n', size);
+    if (cut < size / 2) cut = rest.lastIndexOf('\n', size);
+    if (cut < size / 2) cut = size;
+    out.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): ChannelAdapter {
+  const sendInterval = config.sendIntervalMs ?? 5100;
+  const pollFloor = config.pollFloorMs ?? 4100;
+  const pollTimeout = Math.min(Math.max(config.pollTimeoutSec ?? 25, 0), 25);
+
+  let setup: ChannelSetup | null = null;
+  let abort = new AbortController();
+  let loop: Promise<void> | null = null;
+  let connected = false;
+  let state: State = {};
+  let chain: Promise<unknown> = Promise.resolve();
+  let lastSend = 0;
+  let lastStatus = 0;
+  const seen = new Set<string>();
+  const lastInbound = new Map<string, string>(); // platformId -> last inbound message id (for typing)
+
+  function load(): State {
+    try {
+      return JSON.parse(readFileSync(config.statePath, 'utf8'));
+    } catch {
+      return {};
+    }
+  }
+
+  function save(): void {
+    mkdirSync(path.dirname(config.statePath), { recursive: true, mode: 0o700 });
+    const tmp = config.statePath + '.tmp';
+    writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+    renameSync(tmp, config.statePath);
+  }
+
+  async function call(method: string, p: string, body?: unknown, signal?: AbortSignal): Promise<ApiResponse> {
+    const res = await fetch(config.baseUrl + p, {
+      method,
+      signal,
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const raw = res.status === 204 ? '' : await res.text();
+    let json: any;
+    try {
+      json = raw ? JSON.parse(raw) : undefined;
+    } catch {
+      json = undefined;
+    }
+    return { status: res.status, json, retryAfter: Number(res.headers.get('retry-after')) || 0 };
+  }
+
+  /** Read receipt, optionally with typing. Resolves to the HTTP status, 0 on network error or when skipped. */
+  async function markRead(messageId: string, typing: boolean, wait: boolean): Promise<number> {
+    const gap = lastStatus + sendInterval - Date.now();
+    if (gap > 0) {
+      if (!wait) return 0;
+      await sleep(gap);
+    }
+    lastStatus = Date.now();
+    const body: Record<string, unknown> = { messaging_product: 'whatsapp', status: 'read', message_id: messageId };
+    if (typing) body.typing_indicator = { type: 'text' };
+    try {
+      return (await call('POST', '/statuses', body)).status;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Paced send of one text message. Resolves to the wamid; undefined on a network error (may have been sent). */
+  async function sendNow(to: string, text: string): Promise<string | undefined> {
+    const body = { messaging_product: 'whatsapp', to, type: 'text', text: { body: text.slice(0, MAX_TEXT) } };
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const gap = lastSend + sendInterval - Date.now();
+      if (gap > 0) await sleep(gap);
+      lastSend = Date.now();
+      let res: ApiResponse;
+      try {
+        res = await call('POST', '/messages', body);
+      } catch (err) {
+        // Connection reset / timeout: unknown whether it was sent; don't risk a duplicate.
+        log.warn('WhatsApp Agent: send failed (network); not retrying', { err });
+        return undefined;
+      }
+      if (res.status >= 200 && res.status < 300) return res.json?.messages?.[0]?.id;
+      if (res.status === 429 || res.status === 503) {
+        await sleep(Math.max(res.retryAfter * 1000, sendInterval * 2 ** attempt));
+        continue;
+      }
+      throw new Error(`WhatsApp Agent send rejected: HTTP ${res.status} code=${res.json?.error?.code ?? '?'}`);
+    }
+    throw new Error('WhatsApp Agent send failed: rate limited');
+  }
+
+  /** Serialized so pacing holds across concurrent deliveries. */
+  function send(to: string, text: string): Promise<string | undefined> {
+    const job = chain.then(() => sendNow(to, text));
+    chain = job.catch(() => undefined);
+    return job;
+  }
+
+  /** The platform only lets the creator message the agent; a read receipt confirms it (403 otherwise). */
+  async function verifySender(m: WaMessage): Promise<boolean> {
+    const status = await markRead(m.id, true, true);
+    if (status === 200) {
+      if (state.creator !== m.from) {
+        state.creator = m.from;
+        save();
+      }
+      return true;
+    }
+    if (status === 403) log.warn('WhatsApp Agent: dropped message from a sender that is not the agent creator');
+    else if (m.from === state.creator)
+      return true; // receipt failed transiently; sender already verified
+    else log.warn('WhatsApp Agent: could not verify sender; message dropped', { status });
+    return false;
+  }
+
+  async function handleMessage(m: WaMessage): Promise<void> {
+    if (m.type !== 'text') return; // reactions, media: not supported yet
+    const text = (m.text?.body ?? '').trim();
+    if (!text || !setup) return;
+    if (!(await verifySender(m))) return;
+    lastInbound.set(m.from, m.id);
+    setup.onMetadata(m.from, 'WhatsApp Agent', false);
+    await setup.onInbound(m.from, null, {
+      id: m.id,
+      kind: 'chat',
+      content: { text, sender: m.from, senderId: `whatsapp-agent:${m.from}`, senderName: m.from },
+      timestamp: m.timestamp ? new Date(Number(m.timestamp) * 1000).toISOString() : new Date().toISOString(),
+      isMention: true,
+      isGroup: false,
+    });
+  }
+
+  async function handleUpdates(json: any): Promise<void> {
+    for (const entry of json?.entry ?? []) {
+      for (const change of entry?.changes ?? []) {
+        for (const m of change?.value?.messages ?? []) {
+          if (!m?.id || seen.has(m.id)) continue;
+          seen.add(m.id);
+          if (seen.size > 500) seen.delete(seen.values().next().value!);
+          try {
+            await handleMessage(m as WaMessage);
+          } catch (err) {
+            log.error('WhatsApp Agent: failed to handle message', { err });
+          }
+        }
+      }
+    }
+    if (typeof json?.next_offset === 'number') {
+      state.offset = json.next_offset;
+      save();
+    }
+  }
+
+  async function run(signal: AbortSignal): Promise<void> {
+    let backoff = 0;
+    while (!signal.aborted) {
+      const started = Date.now();
+      const q = new URLSearchParams({ limit: '50', timeout: String(pollTimeout) });
+      if (state.offset !== undefined) q.set('offset', String(state.offset));
+      let res: ApiResponse;
+      try {
+        res = await call('GET', `/updates?${q}`, undefined, signal);
+      } catch (err) {
+        if (signal.aborted) break;
+        backoff = Math.min(Math.max(backoff * 2, 2000), 60000);
+        log.warn('WhatsApp Agent: poll failed; backing off', { ms: backoff, err });
+        await sleep(backoff, signal);
+        continue;
+      }
+      if (res.status === 200) {
+        backoff = 0;
+        await handleUpdates(res.json);
+      } else if (res.status === 204) {
+        backoff = 0; // nothing new; re-poll with the same offset
+      } else if (res.status === 409) {
+        log.warn('WhatsApp Agent: another poller replaced this one (409); stopping');
+        break;
+      } else if (res.status === 401 || (res.status === 400 && res.json?.error?.code === 100)) {
+        log.error('WhatsApp Agent: API key rejected; regenerate it in the agent chat info > API key');
+        break;
+      } else {
+        backoff = Math.min(Math.max(backoff * 2, res.retryAfter * 1000, 2000), 60000);
+        log.warn('WhatsApp Agent: poll error; backing off', { status: res.status, ms: backoff });
+        await sleep(backoff, signal);
+      }
+      const elapsed = Date.now() - started;
+      if (elapsed < pollFloor) await sleep(pollFloor - elapsed, signal);
+    }
+    connected = false;
+  }
+
+  return {
+    name: 'whatsapp-agent',
+    channelType: 'whatsapp-agent',
+    supportsThreads: false,
+    defaults: WHATSAPP_AGENT_DEFAULTS,
+
+    async setup(cfg: ChannelSetup): Promise<void> {
+      setup = cfg;
+      state = load();
+      abort = new AbortController();
+      connected = true;
+      loop = run(abort.signal);
+      log.info('WhatsApp Agent channel connected');
+    },
+
+    async teardown(): Promise<void> {
+      abort.abort();
+      await loop;
+      loop = null;
+      connected = false;
+      log.info('WhatsApp Agent channel disconnected');
+    },
+
+    isConnected(): boolean {
+      return connected;
+    },
+
+    async deliver(platformId: string, _threadId: string | null, message: OutboundMessage): Promise<string | undefined> {
+      const content = message.content as Record<string, unknown> | string | undefined;
+      const text = typeof content === 'string' ? content : typeof content?.text === 'string' ? content.text : '';
+      if (message.files?.length) {
+        log.warn('WhatsApp Agent: outbound files not supported; dropped', { count: message.files.length });
+      }
+      const parts = chunk(toWhatsApp(text));
+      let first: string | undefined;
+      for (let i = 0; i < parts.length; i++) {
+        const suffix = parts.length > 1 ? `\n(${i + 1}/${parts.length})` : '';
+        try {
+          const id = await send(platformId, parts[i] + suffix);
+          first ??= id;
+        } catch (err) {
+          // Nothing sent yet: let the host retry. Partly sent: a retry would duplicate earlier parts.
+          if (i === 0) throw err;
+          log.error('WhatsApp Agent: reply partly sent', { sent: i, total: parts.length, err });
+          break;
+        }
+      }
+      return first;
+    },
+
+    async setTyping(platformId: string): Promise<void> {
+      const id = lastInbound.get(platformId);
+      if (id) await markRead(id, true, false); // statuses are rate limited: skip rather than wait
+    },
+  };
+}
+
+/**
+ * One-to-one chat with the agent's creator only (platform-enforced), so DMs
+ * always engage and there are no groups. 'strict' matches the other personal
+ * accounts (Baileys WhatsApp, Signal): the owner is granted explicitly.
+ */
+const WHATSAPP_AGENT_DEFAULTS: ChannelDefaults = {
+  dm: { engageMode: 'pattern', engagePattern: '.', threads: false, unknownSenderPolicy: 'strict' },
+  group: { engageMode: 'mention', threads: false, unknownSenderPolicy: 'strict' },
+  mentions: 'dm-only',
+};
+
+registerChannelAdapter('whatsapp-agent', {
+  factory: () => {
+    // NOT FOR DEPLOYMENT: self-hosted personal install. The key is read from the
+    // install's .env file only (readEnvFile keeps it out of process.env), like
+    // every other NanoClaw channel credential.
+    const env = readEnvFile(['WHATSAPP_AGENT_API_KEY', 'WHATSAPP_AGENT_BASE_URL']);
+    const apiKey = (env.WHATSAPP_AGENT_API_KEY || '').trim();
+    if (!apiKey) return null;
+    return createWhatsAppAgentAdapter({
+      apiKey,
+      baseUrl: resolveBaseUrl(process.env.WHATSAPP_AGENT_BASE_URL || env.WHATSAPP_AGENT_BASE_URL),
+      statePath: path.join(DATA_DIR, 'whatsapp-agent', 'state.json'),
+    });
+  },
+  defaults: WHATSAPP_AGENT_DEFAULTS,
+});
