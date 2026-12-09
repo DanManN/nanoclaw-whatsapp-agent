@@ -352,6 +352,11 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
       return first;
     },
 
+    /** ensureUserDm() otherwise uses the bare handle, which would not match the prefixed inbound platformId. */
+    async openDM(userHandle: string): Promise<string> {
+      return `whatsapp-agent:${userHandle}`;
+    },
+
     async setTyping(platformId: string): Promise<void> {
       const id = lastInbound.get(platformId);
       if (id) await markRead(id, true, false); // statuses are rate limited: skip rather than wait

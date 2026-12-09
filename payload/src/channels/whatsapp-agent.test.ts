@@ -198,6 +198,10 @@ describe('whatsapp-agent outbound', () => {
     });
   });
 
+  it('openDM returns the same prefixed platform id the inbound path uses', async () => {
+    expect(await make().openDM!(OWNER)).toBe(`whatsapp-agent:${OWNER}`);
+  });
+
   it('splits long replies into numbered parts', async () => {
     const a = make();
     await a.setup(mockSetup());
