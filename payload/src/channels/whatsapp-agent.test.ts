@@ -120,7 +120,7 @@ describe('whatsapp-agent inbound', () => {
     expect(receipt.body).toMatchObject({ messaging_product: 'whatsapp', status: 'read', message_id: 'wamid.1' });
 
     const [platformId, threadId, msg] = vi.mocked(setup.onInbound).mock.calls[0];
-    expect(platformId).toBe(OWNER);
+    expect(platformId).toBe(`whatsapp-agent:${OWNER}`); // matches namespacedPlatformId() used by init-first-agent
     expect(threadId).toBeNull();
     expect(msg).toMatchObject({
       id: 'wamid.1',
@@ -185,7 +185,7 @@ describe('whatsapp-agent outbound', () => {
     );
     const a = make();
     await a.setup(mockSetup());
-    const id = await a.deliver(OWNER, null, { kind: 'chat', content: { text: '**bold** reply' } });
+    const id = await a.deliver(`whatsapp-agent:${OWNER}`, null, { kind: 'chat', content: { text: '**bold** reply' } });
     expect(id).toBe('wamid.out');
     const send = calls.find((c) => c.url.pathname.endsWith('/messages'))!;
     expect(send.method).toBe('POST');

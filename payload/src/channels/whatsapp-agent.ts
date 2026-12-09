@@ -229,9 +229,11 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
     const text = (m.text?.body ?? '').trim();
     if (!text || !setup) return;
     if (!(await verifySender(m))) return;
-    lastInbound.set(m.from, m.id);
-    setup.onMetadata(m.from, 'WhatsApp Agent', false);
-    await setup.onInbound(m.from, null, {
+    // Same shape namespacedPlatformId() gives init-first-agent / ncl, or the router misses the wiring.
+    const platformId = `whatsapp-agent:${m.from}`;
+    lastInbound.set(platformId, m.id);
+    setup.onMetadata(platformId, 'WhatsApp Agent', false);
+    await setup.onInbound(platformId, null, {
       id: m.id,
       kind: 'chat',
       content: { text, sender: m.from, senderId: `whatsapp-agent:${m.from}`, senderName: m.from },
@@ -338,7 +340,7 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
       for (let i = 0; i < parts.length; i++) {
         const suffix = parts.length > 1 ? `\n(${i + 1}/${parts.length})` : '';
         try {
-          const id = await send(platformId, parts[i] + suffix);
+          const id = await send(platformId.replace(/^whatsapp-agent:/, ''), parts[i] + suffix);
           first ??= id;
         } catch (err) {
           // Nothing sent yet: let the host retry. Partly sent: a retry would duplicate earlier parts.
