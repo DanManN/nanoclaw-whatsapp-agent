@@ -25,18 +25,33 @@ Copy the adapter from this skill's `payload/` into `src/channels/`
 payload/src/channels/whatsapp-agent.ts -> src/channels/whatsapp-agent.ts
 payload/src/channels/whatsapp-agent.test.ts -> src/channels/whatsapp-agent.test.ts
 payload/src/channels/whatsapp-agent-registration.test.ts -> src/channels/whatsapp-agent-registration.test.ts
+payload/scripts/whatsapp-agent-hooks.mjs -> scripts/whatsapp-agent-hooks.mjs
 ```
 
 ### 2. Register the adapter
 
 Append the self-registration import to the channel barrel (skipped if the line
-is already present). This one line is the skill's only reach-in into core:
+is already present):
 
 ```nc:append to:src/channels/index.ts
 import './whatsapp-agent.js';
 ```
 
-### 3. Build and validate
+### 3. Add the turn-ended hook
+
+The agent container knows when a turn ends; the host does not. This inserts a
+marked block into `container/agent-runner/src/poll-loop.ts` that writes a
+`turn_ended` system row at the end of each turn. The adapter handles it to stop
+the typing indicator, and tells the user when a turn ended without a reply. The
+script replaces its own block on re-run and fails if NanoClaw changed the
+surrounding code. The agent-runner source is mounted into the container, so no
+image rebuild is needed; the next container picks it up.
+
+```nc:run effect:refresh
+node scripts/whatsapp-agent-hooks.mjs apply
+```
+
+### 4. Build and validate
 
 ```nc:run effect:build
 pnpm run build
@@ -115,7 +130,7 @@ wire this channel with `/init-first-agent` (or `/manage-channels`).
 
 - Text in and out. Markdown is converted to WhatsApp formatting (`*bold*`, `_italic_`, `~strike~`).
 - Long replies are split into numbered parts of up to 3,900 characters (platform cap 4,096).
-- Typing indicator: sent with the read receipt for your last message.
+- Typing indicator: sent with the read receipt for your last message and kept on until the agent's turn ends, including through long tool calls and after a mid-turn message. A turn that ends without any reply sends `(Finished without sending a reply.)`. `logs/nanoclaw.log` shows `typing on, waiting for reply`, then `turn ended, typing off` or `turn ended without a reply`.
 - Paced to the platform limits: about 12 sends and 12 statuses per minute, and 15 polls per minute.
 
 Not supported yet: reactions, media in or out (outbound files are logged and dropped), quoted replies.

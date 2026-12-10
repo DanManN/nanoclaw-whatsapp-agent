@@ -22,6 +22,8 @@ import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, OutboundMessage } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { registerDeliveryAction } from '../delivery.js';
+import { unguarded } from '../guard/index.js';
 
 const DEFAULT_BASE_URL = 'https://api.whatsapp.com/agent/v1';
 const MAX_TEXT = 4096; // platform cap per text message
@@ -109,6 +111,9 @@ export function chunk(text: string, size = CHUNK): string[] {
   return out;
 }
 
+/** The live adapter's turn_ended handler (one adapter per install). */
+let onTurnEnded: ((content: Record<string, unknown>) => Promise<void>) | null = null;
+
 export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): ChannelAdapter {
   const sendInterval = config.sendIntervalMs ?? 5100;
   const pollFloor = config.pollFloorMs ?? 4100;
@@ -127,11 +132,14 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
   // The indicator lasts ~25s and statuses are rate limited, so refresh like opencode-whatsapp (22s), not on every 4s host tick.
   const TYPING_REFRESH_MS = config.typingRefreshMs ?? 20000;
   const lastTyping = new Map<string, number>(); // platformId -> when typing was last shown
-  // Chats waiting on a reply. The host stops typing once the agent's heartbeat is
-  // ~6s stale (long tool calls, slow first token), so keep it on here until a
-  // reply is delivered. No cap: dots that never stop mean the agent ended its
-  // turn without sending anything.
+  // Chats whose turn is still running. The host stops typing once the agent's
+  // heartbeat is ~6s stale (long tool calls, slow first token), so keep it on
+  // here until the agent-runner hook reports `turn_ended` (see
+  // scripts/whatsapp-agent-hooks.mjs). Until the first `turn_ended` arrives
+  // (hook not installed), a delivered reply ends the wait instead.
   const awaitingReply = new Set<string>();
+  const replied = new Set<string>(); // chats sent something since their last inbound
+  let turnSignals = false;
   let keepalive: NodeJS.Timeout | null = null;
   // Routing awaits the container wake (up to a minute on a cold start); run it
   // in order but off the poll loop so the next message is still read promptly.
@@ -249,6 +257,7 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
     lastTyping.set(platformId, Date.now()); // verifySender's receipt already showed typing
     if (!awaitingReply.has(platformId)) log.info('WhatsApp Agent: typing on, waiting for reply', { platformId });
     awaitingReply.add(platformId);
+    replied.delete(platformId);
     const s = setup;
     routing = routing.then(async () => {
       try {
@@ -265,6 +274,30 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
         log.error('WhatsApp Agent: failed to route message', { err });
       }
     });
+  }
+
+  /**
+   * The agent-runner reports a finished turn. `inReplyTo` is the turn's first
+   * inbound id plus `:<agent group>`; if a newer message is waiting, its own
+   * turn reports later, so leave typing on.
+   */
+  async function turnEnded(content: Record<string, unknown>): Promise<void> {
+    const platformId = content.platformId;
+    if (content.channelType !== 'whatsapp-agent' || typeof platformId !== 'string') return;
+    turnSignals = true;
+    const first = String(content.inReplyTo ?? '').replace(/:[^:]*$/, '');
+    if (!awaitingReply.has(platformId) || lastInbound.get(platformId) !== first) return;
+    awaitingReply.delete(platformId);
+    if (replied.has(platformId)) {
+      log.info('WhatsApp Agent: turn ended, typing off', { platformId });
+      return;
+    }
+    log.info('WhatsApp Agent: turn ended without a reply', { platformId });
+    try {
+      await send(platformId.replace(/^whatsapp-agent:/, ''), '(Finished without sending a reply.)');
+    } catch (err) {
+      log.warn('WhatsApp Agent: could not send the no-reply note', { err });
+    }
   }
 
   /** Refresh typing for every chat still waiting on a reply. */
@@ -345,6 +378,7 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
 
     async setup(cfg: ChannelSetup): Promise<void> {
       setup = cfg;
+      onTurnEnded = turnEnded;
       state = load();
       abort = new AbortController();
       connected = true;
@@ -356,6 +390,7 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
 
     async teardown(): Promise<void> {
       abort.abort();
+      if (onTurnEnded === turnEnded) onTurnEnded = null;
       if (keepalive) clearInterval(keepalive);
       keepalive = null;
       await loop;
@@ -381,7 +416,10 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
         try {
           const id = await send(platformId.replace(/^whatsapp-agent:/, ''), parts[i] + suffix);
           first ??= id;
-          if (awaitingReply.delete(platformId)) log.info('WhatsApp Agent: reply delivered, typing off', { platformId });
+          replied.add(platformId);
+          if (!turnSignals && awaitingReply.delete(platformId)) {
+            log.info('WhatsApp Agent: reply delivered, typing off', { platformId });
+          }
         } catch (err) {
           // Nothing sent yet: let the host retry. Partly sent: a retry would duplicate earlier parts.
           if (i === 0) throw err;
@@ -400,6 +438,7 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
     async setTyping(platformId: string): Promise<void> {
       const id = lastInbound.get(platformId);
       if (!id || Date.now() - (lastTyping.get(platformId) ?? 0) < TYPING_REFRESH_MS) return;
+      if (turnSignals && !awaitingReply.has(platformId)) return; // turn already reported over
       // statuses are rate limited: skip rather than wait; a skipped refresh is retried on the next host tick
       if ((await markRead(id, true, false)) === 200) lastTyping.set(platformId, Date.now());
     },
@@ -416,6 +455,15 @@ const WHATSAPP_AGENT_DEFAULTS: ChannelDefaults = {
   group: { engageMode: 'mention', threads: false, unknownSenderPolicy: 'strict' },
   mentions: 'dm-only',
 };
+
+// Written by the agent-runner hook (scripts/whatsapp-agent-hooks.mjs) when a turn ends.
+registerDeliveryAction(
+  'turn_ended',
+  async (content) => {
+    await onTurnEnded?.(content);
+  },
+  unguarded('typing and no-reply notice for the agent creator; no state change'),
+);
 
 registerChannelAdapter('whatsapp-agent', {
   factory: () => {

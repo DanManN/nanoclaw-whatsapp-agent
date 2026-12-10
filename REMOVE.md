@@ -10,10 +10,11 @@ Delete the self-registration import from `src/channels/index.ts` (skip if alread
 import './whatsapp-agent.js';
 ```
 
-Then delete the copied adapter and its tests:
+Remove the turn-ended hook from the agent-runner, then delete the copied adapter, its tests and the hook script:
 
 ```bash
-rm -f src/channels/whatsapp-agent.ts src/channels/whatsapp-agent.test.ts src/channels/whatsapp-agent-registration.test.ts
+node scripts/whatsapp-agent-hooks.mjs remove
+rm -f src/channels/whatsapp-agent.ts src/channels/whatsapp-agent.test.ts src/channels/whatsapp-agent-registration.test.ts scripts/whatsapp-agent-hooks.mjs
 ```
 
 ## 2. Remove credentials and state

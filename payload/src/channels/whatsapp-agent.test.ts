@@ -6,10 +6,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./channel-registry.js', () => ({ registerChannelAdapter: vi.fn() }));
 vi.mock('../env.js', () => ({ readEnvFile: vi.fn(() => ({})) }));
+vi.mock('../delivery.js', () => ({ registerDeliveryAction: vi.fn() }));
+vi.mock('../guard/index.js', () => ({ unguarded: (reason: string) => ({ reason }) }));
 vi.mock('../log.js', () => ({ log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 
+import { registerDeliveryAction } from '../delivery.js';
 import type { ChannelAdapter, ChannelSetup } from './adapter.js';
 import { chunk, createWhatsAppAgentAdapter, resolveBaseUrl, toWhatsApp } from './whatsapp-agent.js';
+
+// Registered once at import; captured before any per-test mock reset.
+const turnEndedHandler = vi.mocked(registerDeliveryAction).mock.calls.find((c) => c[0] === 'turn_ended')![1];
 
 const BASE = 'https://api.example.test/agent/v1';
 const OWNER = 'user:111';
@@ -223,6 +229,61 @@ describe('whatsapp-agent inbound', () => {
       expect(calls.length).toBe(1);
       await a.teardown();
     }
+  });
+});
+
+describe('whatsapp-agent turn_ended', () => {
+  const turnEnded = (content: Record<string, unknown>) => turnEndedHandler(content as never, {} as never);
+  const ended = (id: string) => ({
+    action: 'turn_ended',
+    platformId: `whatsapp-agent:${OWNER}`,
+    channelType: 'whatsapp-agent',
+    inReplyTo: `${id}:ag-1`,
+  });
+  const typing = () => calls.filter((c) => c.url.pathname.endsWith('/statuses') && c.body.typing_indicator).length;
+  const sends = () => calls.filter((c) => c.url.pathname.endsWith('/messages')).map((c) => c.body.text.body as string);
+
+  async function started(messages: unknown[]) {
+    routes.push(updatesOnce(messages));
+    const setup = mockSetup();
+    adapter = createWhatsAppAgentAdapter({
+      apiKey: 'test-key',
+      baseUrl: BASE,
+      statePath: path.join(dir, 'state.json'),
+      sendIntervalMs: 0,
+      pollFloorMs: 0,
+      typingRefreshMs: 20,
+    });
+    await adapter.setup(setup);
+    await vi.waitFor(() => expect(setup.onInbound).toHaveBeenCalledTimes(messages.length));
+    return adapter;
+  }
+
+  it('keeps typing on after a mid-turn reply and stops it when the turn ends', async () => {
+    const a = await started([textMsg('wamid.1', 'hi')]);
+    await turnEnded(ended('wamid.0')); // an earlier turn: switches to turn signals, changes nothing
+    await a.deliver(`whatsapp-agent:${OWNER}`, null, { kind: 'chat', content: 'checking…' });
+    const atReply = typing();
+    await vi.waitFor(() => expect(typing()).toBeGreaterThan(atReply)); // still working
+    await turnEnded(ended('wamid.1'));
+    const atEnd = typing();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(typing()).toBe(atEnd);
+    expect(sends()).toEqual(['checking…']);
+  });
+
+  it('tells the user when a turn ends without a reply', async () => {
+    await started([textMsg('wamid.1', 'hi')]);
+    await turnEnded(ended('wamid.1'));
+    expect(sends()).toEqual(['(Finished without sending a reply.)']);
+  });
+
+  it('ignores the end of a turn that started before the latest message', async () => {
+    await started([textMsg('wamid.1', 'one'), textMsg('wamid.2', 'two')]);
+    await turnEnded(ended('wamid.1'));
+    expect(sends()).toEqual([]);
+    const before = typing();
+    await vi.waitFor(() => expect(typing()).toBeGreaterThan(before)); // still waiting on the second
   });
 });
 
