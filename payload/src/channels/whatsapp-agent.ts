@@ -131,8 +131,9 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
   let lastStatus = 0;
   const seen = new Set<string>();
   const lastInbound = new Map<string, string>(); // platformId -> last inbound message id (for typing)
-  // The indicator lasts ~25s and statuses are rate limited, so refresh like opencode-whatsapp (22s), not on every 4s host tick.
-  const TYPING_REFRESH_MS = config.typingRefreshMs ?? 20000;
+  // The indicator lasts ~25s and statuses are rate limited, so refresh every 15s rather than on every
+  // host tick: ~10s of slack lets a skipped or failed refresh retry (1s ticks) before the dots expire.
+  const TYPING_REFRESH_MS = config.typingRefreshMs ?? 15000;
   const lastTyping = new Map<string, number>(); // platformId -> when typing was last shown
   // Chats whose turn is still running. The host stops typing once the agent's
   // heartbeat is ~6s stale (long tool calls, slow first token), so keep it on
@@ -182,11 +183,11 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
     return { status: res.status, json, retryAfter: Number(res.headers.get('retry-after')) || 0 };
   }
 
-  /** Read receipt, optionally with typing. Resolves to the HTTP status, 0 on network error or when skipped. */
+  /** Read receipt, optionally with typing. Resolves to the HTTP status, 0 on network error, -1 when skipped. */
   async function markRead(messageId: string, typing: boolean, wait: boolean): Promise<number> {
     const gap = lastStatus + sendInterval - Date.now();
     if (gap > 0) {
-      if (!wait) return 0;
+      if (!wait) return -1;
       await sleep(gap);
     }
     lastStatus = Date.now();
@@ -308,8 +309,12 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
     for (const platformId of awaitingReply) {
       const id = lastInbound.get(platformId);
       if (!id || Date.now() - (lastTyping.get(platformId) ?? 0) < TYPING_REFRESH_MS) continue;
+      const since = Date.now() - (lastTyping.get(platformId) ?? 0);
       void markRead(id, true, false).then((status) => {
         if (status === 200) lastTyping.set(platformId, Date.now());
+        else if (status === -1)
+          log.info('WhatsApp Agent: typing refresh skipped (status rate limit), retrying', { platformId, since });
+        else log.warn('WhatsApp Agent: typing refresh failed, retrying', { platformId, status, since });
       });
     }
   }
@@ -386,7 +391,7 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
       abort = new AbortController();
       connected = true;
       loop = run(abort.signal);
-      keepalive = setInterval(keepTyping, Math.min(4000, TYPING_REFRESH_MS));
+      keepalive = setInterval(keepTyping, Math.min(1000, TYPING_REFRESH_MS));
       keepalive.unref();
       log.info('WhatsApp Agent channel connected');
     },

@@ -282,14 +282,14 @@ describe('whatsapp-agent turn_ended', () => {
       statePath: path.join(dir, 'state.json'),
       sendIntervalMs: 0,
       pollFloorMs: 0,
-      typingRefreshMs: 5000, // ticks every 4s; without the reset the next refresh would come at ~8s
+      typingRefreshMs: 5000, // ticks every 1s; without the reset the next refresh would come at ~5s
     });
     await adapter.setup(setup);
     await vi.waitFor(() => expect(setup.onInbound).toHaveBeenCalledTimes(1));
     await turnEnded(ended('wamid.0'));
     await adapter.deliver(`whatsapp-agent:${OWNER}`, null, { kind: 'chat', content: 'checking…' });
     const atSend = typing();
-    await vi.waitFor(() => expect(typing()).toBeGreaterThan(atSend), { timeout: 4500, interval: 100 });
+    await vi.waitFor(() => expect(typing()).toBeGreaterThan(atSend), { timeout: 2000, interval: 100 });
   }, 10000);
 
   it('waits for turn_ended from the first turn when the hook is installed', async () => {
