@@ -142,6 +142,44 @@ describe('whatsapp-agent inbound', () => {
     expect(calls.filter((c) => c.url.pathname.endsWith('/statuses'))).toHaveLength(1); // only the read receipt
   });
 
+  it('keeps typing on until a reply is delivered, then stops', async () => {
+    routes.push(updatesOnce([textMsg('wamid.1', 'hello')]));
+    const setup = mockSetup();
+    adapter = createWhatsAppAgentAdapter({
+      apiKey: 'test-key',
+      baseUrl: BASE,
+      statePath: path.join(dir, 'state.json'),
+      sendIntervalMs: 0,
+      pollFloorMs: 0,
+      typingRefreshMs: 20,
+    });
+    await adapter.setup(setup);
+    await vi.waitFor(() => expect(setup.onInbound).toHaveBeenCalledTimes(1));
+    const typing = () => calls.filter((c) => c.url.pathname.endsWith('/statuses') && c.body.typing_indicator).length;
+    await vi.waitFor(() => expect(typing()).toBeGreaterThanOrEqual(3)); // receipt + refreshes, no host calls
+    await adapter.deliver(`whatsapp-agent:${OWNER}`, null, { kind: 'chat', content: 'done' });
+    const after = typing();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(typing()).toBe(after);
+  });
+
+  it('keeps polling while the host is still routing an earlier message', async () => {
+    let n = 0;
+    routes.push((url) => {
+      if (!url.pathname.endsWith('/updates') || n >= 2) return undefined;
+      n++;
+      return {
+        status: 200,
+        body: { entry: [{ changes: [{ value: { messages: [textMsg(`wamid.${n}`, `m${n}`)] } }] }], next_offset: n },
+      };
+    });
+    const setup = mockSetup();
+    vi.mocked(setup.onInbound).mockImplementationOnce(() => new Promise(() => {})); // cold-start wake that never ends
+    await make().setup(setup);
+    await vi.waitFor(() => expect(calls.filter((c) => c.url.pathname.endsWith('/statuses')).length).toBe(2));
+    expect(setup.onInbound).toHaveBeenCalledTimes(1); // second is read and receipted, routed in order after the first
+  });
+
   it('persists next_offset and the verified creator, and resumes from the offset', async () => {
     routes.push(updatesOnce([textMsg('wamid.1', 'hi')], 42));
     const setup = mockSetup();

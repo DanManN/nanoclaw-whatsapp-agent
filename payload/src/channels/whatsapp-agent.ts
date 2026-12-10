@@ -36,6 +36,8 @@ export interface WhatsAppAgentConfig {
   sendIntervalMs?: number;
   /** 15 polls/min per agent. */
   pollFloorMs?: number;
+  /** How often typing is re-shown while waiting on a reply; the indicator lasts ~25s. */
+  typingRefreshMs?: number;
   /** Long-poll timeout, 0-25 s. */
   pollTimeoutSec?: number;
 }
@@ -123,8 +125,17 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
   const seen = new Set<string>();
   const lastInbound = new Map<string, string>(); // platformId -> last inbound message id (for typing)
   // The indicator lasts ~25s and statuses are rate limited, so refresh like opencode-whatsapp (22s), not on every 4s host tick.
-  const TYPING_REFRESH_MS = 20000;
+  const TYPING_REFRESH_MS = config.typingRefreshMs ?? 20000;
   const lastTyping = new Map<string, number>(); // platformId -> when typing was last shown
+  // Chats waiting on a reply. The host stops typing once the agent's heartbeat is
+  // ~6s stale (long tool calls, slow first token), so keep it on here until a
+  // reply is delivered. No cap: dots that never stop mean the agent ended its
+  // turn without sending anything.
+  const awaitingReply = new Set<string>();
+  let keepalive: NodeJS.Timeout | null = null;
+  // Routing awaits the container wake (up to a minute on a cold start); run it
+  // in order but off the poll loop so the next message is still read promptly.
+  let routing: Promise<void> = Promise.resolve();
 
   function load(): State {
     try {
@@ -236,15 +247,35 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
     const platformId = `whatsapp-agent:${m.from}`;
     lastInbound.set(platformId, m.id);
     lastTyping.set(platformId, Date.now()); // verifySender's receipt already showed typing
-    setup.onMetadata(platformId, 'WhatsApp Agent', false);
-    await setup.onInbound(platformId, null, {
-      id: m.id,
-      kind: 'chat',
-      content: { text, sender: m.from, senderId: `whatsapp-agent:${m.from}`, senderName: m.from },
-      timestamp: m.timestamp ? new Date(Number(m.timestamp) * 1000).toISOString() : new Date().toISOString(),
-      isMention: true,
-      isGroup: false,
+    if (!awaitingReply.has(platformId)) log.info('WhatsApp Agent: typing on, waiting for reply', { platformId });
+    awaitingReply.add(platformId);
+    const s = setup;
+    routing = routing.then(async () => {
+      try {
+        s.onMetadata(platformId, 'WhatsApp Agent', false);
+        await s.onInbound(platformId, null, {
+          id: m.id,
+          kind: 'chat',
+          content: { text, sender: m.from, senderId: `whatsapp-agent:${m.from}`, senderName: m.from },
+          timestamp: m.timestamp ? new Date(Number(m.timestamp) * 1000).toISOString() : new Date().toISOString(),
+          isMention: true,
+          isGroup: false,
+        });
+      } catch (err) {
+        log.error('WhatsApp Agent: failed to route message', { err });
+      }
     });
+  }
+
+  /** Refresh typing for every chat still waiting on a reply. */
+  function keepTyping(): void {
+    for (const platformId of awaitingReply) {
+      const id = lastInbound.get(platformId);
+      if (!id || Date.now() - (lastTyping.get(platformId) ?? 0) < TYPING_REFRESH_MS) continue;
+      void markRead(id, true, false).then((status) => {
+        if (status === 200) lastTyping.set(platformId, Date.now());
+      });
+    }
   }
 
   async function handleUpdates(json: any): Promise<void> {
@@ -318,11 +349,15 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
       abort = new AbortController();
       connected = true;
       loop = run(abort.signal);
+      keepalive = setInterval(keepTyping, Math.min(4000, TYPING_REFRESH_MS));
+      keepalive.unref();
       log.info('WhatsApp Agent channel connected');
     },
 
     async teardown(): Promise<void> {
       abort.abort();
+      if (keepalive) clearInterval(keepalive);
+      keepalive = null;
       await loop;
       loop = null;
       connected = false;
@@ -346,6 +381,7 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
         try {
           const id = await send(platformId.replace(/^whatsapp-agent:/, ''), parts[i] + suffix);
           first ??= id;
+          if (awaitingReply.delete(platformId)) log.info('WhatsApp Agent: reply delivered, typing off', { platformId });
         } catch (err) {
           // Nothing sent yet: let the host retry. Partly sent: a retry would duplicate earlier parts.
           if (i === 0) throw err;
