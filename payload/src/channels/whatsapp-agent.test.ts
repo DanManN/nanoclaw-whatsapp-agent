@@ -234,11 +234,12 @@ describe('whatsapp-agent inbound', () => {
 
 describe('whatsapp-agent turn_ended', () => {
   const turnEnded = (content: Record<string, unknown>) => turnEndedHandler(content as never, {} as never);
-  const ended = (id: string) => ({
+  const ended = (id: string, idle = true) => ({
     action: 'turn_ended',
     platformId: `whatsapp-agent:${OWNER}`,
     channelType: 'whatsapp-agent',
-    inReplyTo: `${id}:ag-1`,
+    lastId: `${id}:ag-1`,
+    idle,
   });
   const typing = () => calls.filter((c) => c.url.pathname.endsWith('/statuses') && c.body.typing_indicator).length;
   const sends = () => calls.filter((c) => c.url.pathname.endsWith('/messages')).map((c) => c.body.text.body as string);
@@ -278,12 +279,19 @@ describe('whatsapp-agent turn_ended', () => {
     expect(sends()).toEqual(['(Finished without sending a reply.)']);
   });
 
-  it('ignores the end of a turn that started before the latest message', async () => {
+  it('ends the wait when one turn answered several messages', async () => {
+    await started([textMsg('wamid.1', 'one'), textMsg('wamid.2', 'two')]); // e.g. both arrived during a cold start
+    await turnEnded(ended('wamid.2'));
+    expect(sends()).toEqual(['(Finished without sending a reply.)']);
+  });
+
+  it('keeps waiting while the latest message is not taken yet or another turn is queued', async () => {
     await started([textMsg('wamid.1', 'one'), textMsg('wamid.2', 'two')]);
-    await turnEnded(ended('wamid.1'));
+    await turnEnded(ended('wamid.1')); // the agent has not taken the second message yet
+    await turnEnded(ended('wamid.2', false)); // a follow-up or retry turn is still queued
     expect(sends()).toEqual([]);
     const before = typing();
-    await vi.waitFor(() => expect(typing()).toBeGreaterThan(before)); // still waiting on the second
+    await vi.waitFor(() => expect(typing()).toBeGreaterThan(before));
   });
 });
 

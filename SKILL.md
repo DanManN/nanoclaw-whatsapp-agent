@@ -39,12 +39,13 @@ import './whatsapp-agent.js';
 
 ### 3. Add the turn-ended hook
 
-The agent container knows when a turn ends; the host does not. This inserts a
-marked block into `container/agent-runner/src/poll-loop.ts` that writes a
-`turn_ended` system row at the end of each turn. The adapter handles it to stop
-the typing indicator, and tells the user when a turn ended without a reply. The
-script replaces its own block on re-run and fails if NanoClaw changed the
-surrounding code. The agent-runner source is mounted into the container, so no
+The agent container knows when a turn ends; the host does not. This inserts
+three marked blocks into `container/agent-runner/src/poll-loop.ts`: they track
+the newest message the agent has taken and, at the end of each turn, write a
+`turn_ended` system row naming it and whether another turn is queued. The
+adapter handles it to stop the typing indicator once every message is answered,
+and tells the user when that turn ended without a reply. The script replaces
+its own blocks on re-run and fails if NanoClaw changed the surrounding code. The agent-runner source is mounted into the container, so no
 image rebuild is needed; the next container picks it up.
 
 ```nc:run effect:refresh

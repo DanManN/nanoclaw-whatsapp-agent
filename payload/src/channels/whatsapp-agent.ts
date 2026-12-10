@@ -277,16 +277,17 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
   }
 
   /**
-   * The agent-runner reports a finished turn. `inReplyTo` is the turn's first
-   * inbound id plus `:<agent group>`; if a newer message is waiting, its own
-   * turn reports later, so leave typing on.
+   * The agent-runner reports a finished turn. `lastId` is the newest inbound
+   * message the agent has taken (its id plus `:<agent group>`), `idle` is false
+   * while another turn is queued. Only when the agent is idle and has taken our
+   * latest message is that message answered; otherwise a later turn reports.
    */
   async function turnEnded(content: Record<string, unknown>): Promise<void> {
     const platformId = content.platformId;
     if (content.channelType !== 'whatsapp-agent' || typeof platformId !== 'string') return;
     turnSignals = true;
-    const first = String(content.inReplyTo ?? '').replace(/:[^:]*$/, '');
-    if (!awaitingReply.has(platformId) || lastInbound.get(platformId) !== first) return;
+    const last = String(content.lastId ?? '').replace(/:[^:]*$/, '');
+    if (content.idle !== true || !awaitingReply.has(platformId) || lastInbound.get(platformId) !== last) return;
     awaitingReply.delete(platformId);
     if (replied.has(platformId)) {
       log.info('WhatsApp Agent: turn ended, typing off', { platformId });
