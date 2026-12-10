@@ -253,7 +253,7 @@ describe('whatsapp-agent inbound media', () => {
     return vi.mocked(setup.onInbound).mock.calls[0][2] as any;
   }
 
-  it('follows the lookup url and passes the image as a base64 attachment with the caption', async () => {
+  it('looks up the media url and passes the image as a base64 attachment with the caption', async () => {
     routes.push((url) =>
       url.pathname === '/agent/v1/media/c608-uuid'
         ? { status: 200, body: { url: 'https://lookaside.fbsbx.com/whatsapp/c608' } }
@@ -268,19 +268,24 @@ describe('whatsapp-agent inbound media', () => {
     expect(calls.find((c) => c.url.hostname === 'lookaside.fbsbx.com')!.auth).toBe('Bearer test-key');
   });
 
-  it('accepts bytes straight from the id route, and does not send the key to other hosts', async () => {
-    routes.push((url) => (url.pathname === '/agent/v1/media/c608-uuid' ? { status: 404 } : undefined));
+  it('never sends the key to a media url off Meta hosts', async () => {
     routes.push((url) =>
-      url.pathname === '/agent/v1/c608-uuid' ? { status: 200, body: { url: 'https://cdn.example/x' } } : undefined,
+      url.pathname === '/agent/v1/media/c608-uuid'
+        ? { status: 200, body: { url: 'https://cdn.example/x' } }
+        : undefined,
     );
-    routes.push((url) => (url.hostname === 'cdn.example' ? bytes() : undefined));
     const msg = await routed(imageMsg());
-    expect(msg.content.attachments[0].data).toBe(jpeg.toString('base64'));
-    expect(calls.find((c) => c.url.hostname === 'cdn.example')!.auth).toBe('');
+    expect(msg.content.attachments).toBeUndefined();
+    expect(calls.some((c) => c.url.hostname === 'cdn.example')).toBe(false);
   });
 
-  it('routes the caption with a note when the image cannot be downloaded or fails the sha256 check', async () => {
-    routes.push((url) => (url.pathname.startsWith('/agent/v1/media/') ? bytes() : undefined));
+  it('routes the caption with a note when the image fails the sha256 check', async () => {
+    routes.push((url) =>
+      url.pathname === '/agent/v1/media/c608-uuid'
+        ? { status: 200, body: { url: 'https://lookaside.fbsbx.com/whatsapp/c608' } }
+        : undefined,
+    );
+    routes.push((url) => (url.hostname === 'lookaside.fbsbx.com' ? bytes() : undefined));
     const msg = await routed(imageMsg('not-the-hash'));
     expect(msg.content.attachments).toBeUndefined();
     expect(msg.content.text).toBe('Transcribe this\n[The user sent an image, but it could not be downloaded.]');

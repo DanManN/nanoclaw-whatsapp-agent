@@ -60,7 +60,7 @@ interface WaMessage {
   sticker?: WaMedia;
 }
 
-/** Inbound media, Cloud API shape: `{ id, mime_type, sha256 (base64), caption?, filename? }`. */
+/** Inbound media (manual section 2): `{ id, mime_type, sha256 (Base64), caption?, filename? }`. */
 interface WaMedia {
   id?: string;
   mime_type?: string;
@@ -70,9 +70,9 @@ interface WaMedia {
 }
 
 const MEDIA_TYPES = ['image', 'document', 'audio', 'video', 'sticker'] as const;
-const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
-/** Media URLs the API hands back may point at Meta's CDN; the key is only sent to these hosts. */
-const MEDIA_AUTH_HOSTS = /(^|\.)(whatsapp\.com|whatsapp\.net|fbsbx\.com|fbcdn\.net|facebook\.com)$/;
+const MAX_MEDIA_BYTES = 16 * 1024 * 1024; // manual: 5 MB image, 16 MB video/audio/document
+/** The lookup's `url` is on lookaside.fbsbx.com; the API key is only sent to Meta hosts. */
+const MEDIA_HOSTS = /(^|\.)(fbsbx\.com|whatsapp\.com|whatsapp\.net)$/;
 
 interface State {
   offset?: number;
@@ -203,52 +203,39 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
     return { status: res.status, json, retryAfter: Number(res.headers.get('retry-after')) || 0 };
   }
 
-  /** GET raw bytes; the key only goes to the API itself or Meta hosts. */
-  async function fetchBytes(url: string): Promise<{ status: number; type: string; bytes?: Buffer }> {
-    const u = new URL(url);
-    const auth =
-      u.origin === new URL(config.baseUrl).origin || (u.protocol === 'https:' && MEDIA_AUTH_HOSTS.test(u.hostname));
-    const res = await fetch(url, auth ? { headers: { Authorization: `Bearer ${config.apiKey}` } } : {});
-    const type = res.headers.get('content-type') ?? '';
-    if (!res.ok) return { status: res.status, type };
-    if (Number(res.headers.get('content-length')) > MAX_MEDIA_BYTES) return { status: 413, type };
-    const bytes = Buffer.from(await res.arrayBuffer());
-    return bytes.length > MAX_MEDIA_BYTES ? { status: 413, type } : { status: res.status, type, bytes };
-  }
-
   /**
-   * Download inbound media by id. The Agents API manual is not public, so this
-   * tries the Cloud API's routes under the agent base URL: the lookup answers
-   * either the bytes or JSON with a short-lived `url`. Bytes are checked against
-   * the message's sha256. Every failed attempt is logged.
+   * Download inbound media (manual section 4): `GET /media/<id>` answers JSON
+   * with a `url` on lookaside.fbsbx.com, fetched with the same key. The bytes
+   * must match the message's sha256 (Base64). Returns null and logs why on failure.
    */
   async function downloadMedia(media: WaMedia): Promise<Buffer | null> {
-    const id = encodeURIComponent(media.id ?? '');
-    const tried: string[] = [];
-    for (const p of [`/media/${id}`, `/${id}`]) {
-      try {
-        let r = await fetchBytes(config.baseUrl + p);
-        tried.push(`${p} -> ${r.status}`);
-        if (r.bytes && (r.type.includes('json') || r.bytes[0] === 0x7b)) {
-          const url = JSON.parse(r.bytes.toString('utf8'))?.url; // Cloud API style lookup: { url, mime_type, ... }
-          if (typeof url !== 'string') continue;
-          r = await fetchBytes(url);
-          tried.push(`url -> ${r.status}`);
-        }
-        if (!r.bytes) continue;
-        const sha = createHash('sha256').update(r.bytes).digest('base64');
-        if (media.sha256 && sha !== media.sha256) {
-          tried.push(`sha256 mismatch (${r.type}, ${r.bytes.length} bytes)`);
-          continue;
-        }
-        log.info('WhatsApp Agent: media downloaded', { route: p, bytes: r.bytes.length });
-        return r.bytes;
-      } catch (err) {
-        tried.push(`${p} -> ${String(err)}`);
+    const fail = (reason: string, extra: Record<string, unknown> = {}) => {
+      log.warn('WhatsApp Agent: media download failed', { reason, mediaId: media.id, ...extra });
+      return null;
+    };
+    try {
+      const meta = await call('GET', `/media/${encodeURIComponent(media.id ?? '')}`);
+      const url = meta.json?.url;
+      if (meta.status !== 200 || typeof url !== 'string') {
+        return fail('lookup', { status: meta.status, code: meta.json?.error?.code });
       }
+      const u = new URL(url);
+      if (u.protocol !== 'https:' || !MEDIA_HOSTS.test(u.hostname)) {
+        return fail('unexpected media host', { host: u.hostname });
+      }
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${config.apiKey}` } });
+      if (!res.ok) return fail('fetch', { status: res.status });
+      if (Number(res.headers.get('content-length')) > MAX_MEDIA_BYTES) return fail('too large');
+      const bytes = Buffer.from(await res.arrayBuffer());
+      if (bytes.length > MAX_MEDIA_BYTES) return fail('too large');
+      if (media.sha256 && createHash('sha256').update(bytes).digest('base64') !== media.sha256) {
+        return fail('sha256 mismatch', { bytes: bytes.length });
+      }
+      log.info('WhatsApp Agent: media downloaded', { mediaId: media.id, bytes: bytes.length });
+      return bytes;
+    } catch (err) {
+      return fail('network', { err: String(err) });
     }
-    log.warn('WhatsApp Agent: media download failed', { tried, media: JSON.stringify(media) });
-    return null;
   }
 
   /** Read receipt, optionally with typing. Resolves to the HTTP status, 0 on network error, -1 when skipped. */
