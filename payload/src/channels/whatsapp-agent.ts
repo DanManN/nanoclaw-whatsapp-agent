@@ -418,6 +418,7 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
           const id = await send(platformId.replace(/^whatsapp-agent:/, ''), parts[i] + suffix);
           first ??= id;
           replied.add(platformId);
+          lastTyping.delete(platformId); // sending clears the indicator; re-show on the next tick if the turn goes on
           if (!turnSignals && awaitingReply.delete(platformId)) {
             log.info('WhatsApp Agent: reply delivered, typing off', { platformId });
           }

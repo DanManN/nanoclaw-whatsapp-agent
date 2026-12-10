@@ -273,6 +273,25 @@ describe('whatsapp-agent turn_ended', () => {
     expect(sends()).toEqual(['checking…']);
   });
 
+  it('re-shows typing on the next tick after a mid-turn message, not after the full refresh interval', async () => {
+    routes.push(updatesOnce([textMsg('wamid.1', 'hi')]));
+    const setup = mockSetup();
+    adapter = createWhatsAppAgentAdapter({
+      apiKey: 'test-key',
+      baseUrl: BASE,
+      statePath: path.join(dir, 'state.json'),
+      sendIntervalMs: 0,
+      pollFloorMs: 0,
+      typingRefreshMs: 5000, // ticks every 4s; without the reset the next refresh would come at ~8s
+    });
+    await adapter.setup(setup);
+    await vi.waitFor(() => expect(setup.onInbound).toHaveBeenCalledTimes(1));
+    await turnEnded(ended('wamid.0'));
+    await adapter.deliver(`whatsapp-agent:${OWNER}`, null, { kind: 'chat', content: 'checking…' });
+    const atSend = typing();
+    await vi.waitFor(() => expect(typing()).toBeGreaterThan(atSend), { timeout: 4500, interval: 100 });
+  }, 10000);
+
   it('tells the user when a turn ends without a reply', async () => {
     await started([textMsg('wamid.1', 'hi')]);
     await turnEnded(ended('wamid.1'));
