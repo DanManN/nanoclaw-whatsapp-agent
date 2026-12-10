@@ -292,6 +292,25 @@ describe('whatsapp-agent turn_ended', () => {
     await vi.waitFor(() => expect(typing()).toBeGreaterThan(atSend), { timeout: 4500, interval: 100 });
   }, 10000);
 
+  it('waits for turn_ended from the first turn when the hook is installed', async () => {
+    routes.push(updatesOnce([textMsg('wamid.1', 'hi')]));
+    const setup = mockSetup();
+    adapter = createWhatsAppAgentAdapter({
+      apiKey: 'test-key',
+      baseUrl: BASE,
+      statePath: path.join(dir, 'state.json'),
+      sendIntervalMs: 0,
+      pollFloorMs: 0,
+      typingRefreshMs: 20,
+      turnHookInstalled: true,
+    });
+    await adapter.setup(setup);
+    await vi.waitFor(() => expect(setup.onInbound).toHaveBeenCalledTimes(1));
+    await adapter.deliver(`whatsapp-agent:${OWNER}`, null, { kind: 'chat', content: 'first of several' });
+    const atSend = typing();
+    await vi.waitFor(() => expect(typing()).toBeGreaterThan(atSend)); // no turn_ended seen yet, still typing
+  });
+
   it('tells the user when a turn ends without a reply', async () => {
     await started([textMsg('wamid.1', 'hi')]);
     await turnEnded(ended('wamid.1'));

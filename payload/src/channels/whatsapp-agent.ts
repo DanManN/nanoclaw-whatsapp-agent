@@ -40,6 +40,8 @@ export interface WhatsAppAgentConfig {
   pollFloorMs?: number;
   /** How often typing is re-shown while waiting on a reply; the indicator lasts ~25s. */
   typingRefreshMs?: number;
+  /** The agent-runner turn-ended hook is installed, so typing waits for `turn_ended` from the first turn. */
+  turnHookInstalled?: boolean;
   /** Long-poll timeout, 0-25 s. */
   pollTimeoutSec?: number;
 }
@@ -135,11 +137,11 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
   // Chats whose turn is still running. The host stops typing once the agent's
   // heartbeat is ~6s stale (long tool calls, slow first token), so keep it on
   // here until the agent-runner hook reports `turn_ended` (see
-  // scripts/whatsapp-agent-hooks.mjs). Until the first `turn_ended` arrives
-  // (hook not installed), a delivered reply ends the wait instead.
+  // scripts/whatsapp-agent-hooks.mjs). Without the hook (not found at startup
+  // and no `turn_ended` seen yet), a delivered reply ends the wait instead.
   const awaitingReply = new Set<string>();
   const replied = new Set<string>(); // chats sent something since their last inbound
-  let turnSignals = false;
+  let turnSignals = config.turnHookInstalled ?? false;
   let keepalive: NodeJS.Timeout | null = null;
   // Routing awaits the container wake (up to a minute on a cold start); run it
   // in order but off the poll loop so the next message is still read promptly.
@@ -458,6 +460,16 @@ const WHATSAPP_AGENT_DEFAULTS: ChannelDefaults = {
   mentions: 'dm-only',
 };
 
+/** True when scripts/whatsapp-agent-hooks.mjs has added its blocks to the agent-runner. */
+function turnHookInstalled(): boolean {
+  try {
+    const src = readFileSync(path.resolve(DATA_DIR, '..', 'container/agent-runner/src/poll-loop.ts'), 'utf8');
+    return src.includes('MODULE-HOOK:whatsapp-agent-turn-ended:start');
+  } catch {
+    return false;
+  }
+}
+
 // Written by the agent-runner hook (scripts/whatsapp-agent-hooks.mjs) when a turn ends.
 registerDeliveryAction(
   'turn_ended',
@@ -479,6 +491,7 @@ registerChannelAdapter('whatsapp-agent', {
       apiKey,
       baseUrl: resolveBaseUrl(process.env.WHATSAPP_AGENT_BASE_URL || env.WHATSAPP_AGENT_BASE_URL),
       statePath: path.join(DATA_DIR, 'whatsapp-agent', 'state.json'),
+      turnHookInstalled: turnHookInstalled(),
     });
   },
   defaults: WHATSAPP_AGENT_DEFAULTS,
