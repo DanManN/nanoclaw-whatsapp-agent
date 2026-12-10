@@ -250,7 +250,11 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
   }
 
   async function handleMessage(m: WaMessage): Promise<void> {
-    if (m.type !== 'text') return; // reactions, media: not supported yet
+    if (m.type !== 'text') {
+      // reactions, media: not supported yet. Log the shape so support can be built against the real payload.
+      log.info('WhatsApp Agent: unsupported message type, dropped', { type: m.type, message: JSON.stringify(m) });
+      return;
+    }
     const text = (m.text?.body ?? '').trim();
     if (!text || !setup) return;
     if (!(await verifySender(m))) return;
