@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -20,7 +21,7 @@ const turnEndedHandler = vi.mocked(registerDeliveryAction).mock.calls.find((c) =
 const BASE = 'https://api.example.test/agent/v1';
 const OWNER = 'user:111';
 
-type Route = (url: URL, init: RequestInit) => { status: number; body?: unknown } | undefined;
+type Route = (url: URL, init: RequestInit) => { status: number; body?: unknown } | Response | undefined;
 
 let routes: Route[];
 let calls: { method: string; url: URL; body: any; auth: string }[];
@@ -41,11 +42,11 @@ function installFetch() {
         method: init.method ?? 'GET',
         url,
         body: init.body ? JSON.parse(String(init.body)) : undefined,
-        auth: (init.headers as Record<string, string>).Authorization,
+        auth: (init.headers as Record<string, string> | undefined)?.Authorization ?? '',
       });
       for (const r of routes) {
         const hit = r(url, init);
-        if (hit) return json(hit.status, hit.body);
+        if (hit) return hit instanceof Response ? hit : json(hit.status, hit.body);
       }
       if (url.pathname.endsWith('/updates')) {
         return new Promise<Response>((_, reject) =>
@@ -229,6 +230,60 @@ describe('whatsapp-agent inbound', () => {
       expect(calls.length).toBe(1);
       await a.teardown();
     }
+  });
+});
+
+describe('whatsapp-agent inbound media', () => {
+  const jpeg = Buffer.from('fake jpeg bytes');
+  const sha = createHash('sha256').update(jpeg).digest('base64');
+  const imageMsg = (sha256 = sha) => ({
+    id: 'wamid.img',
+    from: OWNER,
+    type: 'image',
+    timestamp: '1700000000',
+    image: { id: 'c608-uuid', mime_type: 'image/jpeg', sha256, caption: 'Transcribe this' },
+  });
+  const bytes = () => new Response(jpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+
+  async function routed(msg: unknown) {
+    routes.push(updatesOnce([msg]));
+    const setup = mockSetup();
+    await make().setup(setup);
+    await vi.waitFor(() => expect(setup.onInbound).toHaveBeenCalledTimes(1));
+    return vi.mocked(setup.onInbound).mock.calls[0][2] as any;
+  }
+
+  it('follows the lookup url and passes the image as a base64 attachment with the caption', async () => {
+    routes.push((url) =>
+      url.pathname === '/agent/v1/media/c608-uuid'
+        ? { status: 200, body: { url: 'https://lookaside.fbsbx.com/whatsapp/c608' } }
+        : undefined,
+    );
+    routes.push((url) => (url.hostname === 'lookaside.fbsbx.com' ? bytes() : undefined));
+    const msg = await routed(imageMsg());
+    expect(msg.content.text).toBe('Transcribe this');
+    expect(msg.content.attachments).toEqual([
+      { type: 'image', name: undefined, mimeType: 'image/jpeg', size: jpeg.length, data: jpeg.toString('base64') },
+    ]);
+    expect(calls.find((c) => c.url.hostname === 'lookaside.fbsbx.com')!.auth).toBe('Bearer test-key');
+  });
+
+  it('accepts bytes straight from the id route, and does not send the key to other hosts', async () => {
+    routes.push((url) => (url.pathname === '/agent/v1/media/c608-uuid' ? { status: 404 } : undefined));
+    routes.push((url) =>
+      url.pathname === '/agent/v1/c608-uuid' ? { status: 200, body: { url: 'https://cdn.example/x' } } : undefined,
+    );
+    routes.push((url) => (url.hostname === 'cdn.example' ? bytes() : undefined));
+    const msg = await routed(imageMsg());
+    expect(msg.content.attachments[0].data).toBe(jpeg.toString('base64'));
+    expect(calls.find((c) => c.url.hostname === 'cdn.example')!.auth).toBe('');
+  });
+
+  it('routes the caption with a note when the image cannot be downloaded or fails the sha256 check', async () => {
+    routes.push((url) => (url.pathname.startsWith('/agent/v1/media/') ? bytes() : undefined));
+    const msg = await routed(imageMsg('not-the-hash'));
+    expect(msg.content.attachments).toBeUndefined();
+    expect(msg.content.text).toBe('Transcribe this\n[The user sent an image, but it could not be downloaded.]');
   });
 });
 

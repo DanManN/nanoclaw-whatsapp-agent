@@ -130,11 +130,12 @@ wire this channel with `/init-first-agent` (or `/manage-channels`).
 ### Features
 
 - Text in and out. Markdown is converted to WhatsApp formatting (`*bold*`, `_italic_`, `~strike~`).
+- Inbound images, documents, audio, video and stickers are downloaded (checked against the message's sha256, up to 25 MB) and saved to the session inbox, with the caption as the message text. If a download fails the agent gets the caption and a note instead; `logs/nanoclaw.log` shows `media download failed` with each route tried.
 - Long replies are split into numbered parts of up to 3,900 characters (platform cap 4,096).
 - Typing indicator: sent with the read receipt for your last message and kept on until the agent's turn ends, including through long tool calls and after a mid-turn message. A turn that ends without any reply sends `(Finished without sending a reply.)`. `logs/nanoclaw.log` shows `typing on, waiting for reply`, then `turn ended, typing off` or `turn ended without a reply`.
 - Paced to the platform limits: about 12 sends and 12 statuses per minute, and 15 polls per minute.
 
-Not supported yet: reactions, media in or out (outbound files are logged and dropped), quoted replies.
+Not supported yet: reactions, outbound media (outbound files are logged and dropped), quoted replies.
 
 ## Optional configuration
 

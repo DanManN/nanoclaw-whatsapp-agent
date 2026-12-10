@@ -14,6 +14,7 @@
  *
  * Self-registers on import.
  */
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -52,7 +53,26 @@ interface WaMessage {
   timestamp?: string;
   type: string;
   text?: { body?: string };
+  image?: WaMedia;
+  document?: WaMedia;
+  audio?: WaMedia;
+  video?: WaMedia;
+  sticker?: WaMedia;
 }
+
+/** Inbound media, Cloud API shape: `{ id, mime_type, sha256 (base64), caption?, filename? }`. */
+interface WaMedia {
+  id?: string;
+  mime_type?: string;
+  sha256?: string;
+  caption?: string;
+  filename?: string;
+}
+
+const MEDIA_TYPES = ['image', 'document', 'audio', 'video', 'sticker'] as const;
+const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
+/** Media URLs the API hands back may point at Meta's CDN; the key is only sent to these hosts. */
+const MEDIA_AUTH_HOSTS = /(^|\.)(whatsapp\.com|whatsapp\.net|fbsbx\.com|fbcdn\.net|facebook\.com)$/;
 
 interface State {
   offset?: number;
@@ -183,6 +203,54 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
     return { status: res.status, json, retryAfter: Number(res.headers.get('retry-after')) || 0 };
   }
 
+  /** GET raw bytes; the key only goes to the API itself or Meta hosts. */
+  async function fetchBytes(url: string): Promise<{ status: number; type: string; bytes?: Buffer }> {
+    const u = new URL(url);
+    const auth =
+      u.origin === new URL(config.baseUrl).origin || (u.protocol === 'https:' && MEDIA_AUTH_HOSTS.test(u.hostname));
+    const res = await fetch(url, auth ? { headers: { Authorization: `Bearer ${config.apiKey}` } } : {});
+    const type = res.headers.get('content-type') ?? '';
+    if (!res.ok) return { status: res.status, type };
+    if (Number(res.headers.get('content-length')) > MAX_MEDIA_BYTES) return { status: 413, type };
+    const bytes = Buffer.from(await res.arrayBuffer());
+    return bytes.length > MAX_MEDIA_BYTES ? { status: 413, type } : { status: res.status, type, bytes };
+  }
+
+  /**
+   * Download inbound media by id. The Agents API manual is not public, so this
+   * tries the Cloud API's routes under the agent base URL: the lookup answers
+   * either the bytes or JSON with a short-lived `url`. Bytes are checked against
+   * the message's sha256. Every failed attempt is logged.
+   */
+  async function downloadMedia(media: WaMedia): Promise<Buffer | null> {
+    const id = encodeURIComponent(media.id ?? '');
+    const tried: string[] = [];
+    for (const p of [`/media/${id}`, `/${id}`]) {
+      try {
+        let r = await fetchBytes(config.baseUrl + p);
+        tried.push(`${p} -> ${r.status}`);
+        if (r.bytes && (r.type.includes('json') || r.bytes[0] === 0x7b)) {
+          const url = JSON.parse(r.bytes.toString('utf8'))?.url; // Cloud API style lookup: { url, mime_type, ... }
+          if (typeof url !== 'string') continue;
+          r = await fetchBytes(url);
+          tried.push(`url -> ${r.status}`);
+        }
+        if (!r.bytes) continue;
+        const sha = createHash('sha256').update(r.bytes).digest('base64');
+        if (media.sha256 && sha !== media.sha256) {
+          tried.push(`sha256 mismatch (${r.type}, ${r.bytes.length} bytes)`);
+          continue;
+        }
+        log.info('WhatsApp Agent: media downloaded', { route: p, bytes: r.bytes.length });
+        return r.bytes;
+      } catch (err) {
+        tried.push(`${p} -> ${String(err)}`);
+      }
+    }
+    log.warn('WhatsApp Agent: media download failed', { tried, media: JSON.stringify(media) });
+    return null;
+  }
+
   /** Read receipt, optionally with typing. Resolves to the HTTP status, 0 on network error, -1 when skipped. */
   async function markRead(messageId: string, typing: boolean, wait: boolean): Promise<number> {
     const gap = lastStatus + sendInterval - Date.now();
@@ -250,13 +318,15 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
   }
 
   async function handleMessage(m: WaMessage): Promise<void> {
-    if (m.type !== 'text') {
-      // reactions, media: not supported yet. Log the shape so support can be built against the real payload.
+    const kind = (MEDIA_TYPES as readonly string[]).includes(m.type) ? (m.type as (typeof MEDIA_TYPES)[number]) : null;
+    const media = kind ? m[kind] : undefined;
+    if (m.type !== 'text' && !media?.id) {
+      // reactions, contacts, locations: not supported yet. Log the shape so support can be built against it.
       log.info('WhatsApp Agent: unsupported message type, dropped', { type: m.type, message: JSON.stringify(m) });
       return;
     }
-    const text = (m.text?.body ?? '').trim();
-    if (!text || !setup) return;
+    const text = (media ? (media.caption ?? '') : (m.text?.body ?? '')).trim();
+    if ((!text && !media) || !setup) return;
     if (!(await verifySender(m))) return;
     // Same shape namespacedPlatformId() gives init-first-agent / ncl, or the router misses the wiring.
     const platformId = `whatsapp-agent:${m.from}`;
@@ -268,11 +338,37 @@ export function createWhatsAppAgentAdapter(config: WhatsAppAgentConfig): Channel
     const s = setup;
     routing = routing.then(async () => {
       try {
+        // Downloaded here, in order and off the poll loop; the host saves `data` to the session inbox.
+        let body = text;
+        let attachments: Record<string, unknown>[] | undefined;
+        if (media && kind) {
+          const bytes = await downloadMedia(media);
+          if (bytes) {
+            attachments = [
+              {
+                type: kind,
+                name: media.filename,
+                mimeType: media.mime_type,
+                size: bytes.length,
+                data: bytes.toString('base64'),
+              },
+            ];
+          } else {
+            body =
+              `${text}\n[The user sent ${kind === 'image' ? 'an image' : `a ${kind}`}, but it could not be downloaded.]`.trim();
+          }
+        }
         s.onMetadata(platformId, 'WhatsApp Agent', false);
         await s.onInbound(platformId, null, {
           id: m.id,
           kind: 'chat',
-          content: { text, sender: m.from, senderId: `whatsapp-agent:${m.from}`, senderName: m.from },
+          content: {
+            text: body,
+            attachments,
+            sender: m.from,
+            senderId: `whatsapp-agent:${m.from}`,
+            senderName: m.from,
+          },
           timestamp: m.timestamp ? new Date(Number(m.timestamp) * 1000).toISOString() : new Date().toISOString(),
           isMention: true,
           isGroup: false,
